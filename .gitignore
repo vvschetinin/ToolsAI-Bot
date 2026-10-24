@@ -1,0 +1,49 @@
+# === Python ===
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# === Виртуальное окружение (uv) ===
+.venv/
+venv/
+ENV/
+
+# === Кэш инструментов (ruff, pytest, mypy) ===
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.log
+
+# === IDE и редакторы ===
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# === Операционная система ===
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# === Секреты и конфигурация ===
+# ВАЖНО: никогда не коммитить токен бота!
+.env
+.env.local
+.env.*.local
+
+# === Логи приложения ===
+logs/
+*.log
+
+# === Временные файлы разработки ===
+*.tmp
+*.bak
