@@ -11,11 +11,18 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message
+from aiogram.types import Message, FSInputFile
 from dotenv import load_dotenv
 
-# Импортируем ВСЕ функции валидации, включая rate-limit
+# Импортируем наши модули
 from validators import validate_name, validate_contact, validate_task, check_rate_limit
+from database import (
+    init_db,
+    save_application,
+    get_statistics,
+    get_recent_applications,
+    export_to_csv,
+)
 
 # ==========================================
 # 1. НАСТРОЙКА ЛОГИРОВАНИЯ
@@ -53,19 +60,18 @@ class ConsultationStates(StatesGroup):
 
 dp = Dispatcher()
 
+# --- ОБЫЧНЫЕ КОМАНДЫ ПОЛЬЗОВАТЕЛЯ ---
+
 
 @dp.message(Command("start"))
 async def cmd_start(message: Message, state: FSMContext) -> None:
-    """Начало диалога с проверкой лимита частоты."""
     user_id = message.from_user.id if message.from_user else 0
 
-    # 1. ПРОВЕРКА RATE-LIMIT (самая первая защита)
     is_allowed, error_message = check_rate_limit(user_id)
     if not is_allowed:
         await message.answer(f"⏳ {error_message}")
-        return  # Прерываем выполнение, диалог не начинается
+        return
 
-    # 2. Если лимит не превышен, начинаем диалог
     await state.clear()
     await message.answer(
         "Здравствуйте! 👋\n\n"
@@ -119,6 +125,7 @@ async def process_task(message: Message, state: FSMContext, bot: Bot) -> None:
     if not message.text:
         await message.answer("⚠️ Пожалуйста, опишите вашу задачу **текстом**.")
         return
+
     user_input = message.text
     is_valid, error_message = validate_task(user_input)
     if not is_valid:
@@ -132,10 +139,16 @@ async def process_task(message: Message, state: FSMContext, bot: Bot) -> None:
     name = user_data.get("name", "Не указано")
     contact = user_data.get("contact", "Не указано")
     task = user_input
-    user_id = message.from_user.id if message.from_user else "Неизвестно"
+
+    from_user = message.from_user
+    user_id = from_user.id if from_user else 0
+    username = from_user.username if from_user else None
+
+    # Сохраняем заявку в БД
+    app_id = save_application(user_id, username, name, contact, task)
 
     admin_message = (
-        f"🔔 <b>Новая заявка на консультацию!</b>\n\n"
+        f"🔔 <b>Новая заявка на консультацию! (№{app_id})</b>\n\n"
         f"👤 <b>Имя:</b> {name}\n"
         f"📞 <b>Контакт:</b> {contact}\n"
         f"📝 <b>Задача:</b> {task}\n\n"
@@ -145,7 +158,7 @@ async def process_task(message: Message, state: FSMContext, bot: Bot) -> None:
     try:
         await bot.send_message(chat_id=ADMIN_ID, text=admin_message, parse_mode="HTML")
         await message.answer(
-            "✅ <b>Спасибо!</b>\n\nВаша заявка успешно отправлена. Я свяжусь с вами в ближайшее время."
+            f"✅ <b>Спасибо!</b>\n\nВаша заявка (№{app_id}) успешно отправлена. Я свяжусь с вами в ближайшее время."
         )
     except Exception as e:
         logger.error(f"Ошибка отправки заявки админу: {e}")
@@ -156,11 +169,97 @@ async def process_task(message: Message, state: FSMContext, bot: Bot) -> None:
     await state.clear()
 
 
+# --- АДМИНИСТРАТИВНЫЕ КОМАНДЫ (Только для ADMIN_ID) ---
+
+
+def admin_required(handler):
+    """Декоратор для проверки прав администратора."""
+
+    async def wrapper(message: Message, *args, **kwargs):
+        # Безопасно получаем пользователя
+        user = message.from_user
+
+        # Проверяем, что пользователь существует И его ID совпадает с ADMIN_ID
+        if user is None or user.id != ADMIN_ID:
+            await message.answer("⛔ Эта команда доступна только администратору.")
+            return
+
+        return await handler(message, *args, **kwargs)
+
+    return wrapper
+
+
+@admin_required
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message) -> None:
+    """Показывает статистику по заявкам."""
+    stats = get_statistics()
+    text = (
+        "📊 <b>Статистика заявок</b>\n\n"
+        f"📌 Всего заявок: <b>{stats['total']}</b>\n"
+        f"🆕 Новых: <b>{stats['new']}</b>\n"
+        f"⏳ В работе: <b>{stats['in_progress']}</b>\n"
+        f"✅ Закрытых: <b>{stats['closed']}</b>"
+    )
+    await message.answer(text, parse_mode="HTML")
+
+
+@admin_required
+@dp.message(Command("apps"))
+async def cmd_apps(message: Message) -> None:
+    """Показывает последние 5 заявок."""
+    apps = get_recent_applications(limit=5)
+    if not apps:
+        await message.answer("📭 Пока нет ни одной заявки.")
+        return
+
+    text = "📋 <b>Последние 5 заявок:</b>\n\n"
+    status_emoji = {"new": "🆕", "in_progress": "⏳", "closed": "✅"}
+
+    for app in apps:
+        emoji = status_emoji.get(app["status"], "❓")
+        text += (
+            f"{emoji} <b>№{app['id']}</b> | {app['name']}\n"
+            f"📞 {app['contact']}\n"
+            f"📝 {app['task'][:50]}{'...' if len(app['task']) > 50 else ''}\n"
+            f"🕒 {app['created_at']}\n\n"
+        )
+
+    await message.answer(text, parse_mode="HTML")
+
+
+@admin_required
+@dp.message(Command("export"))
+async def cmd_export(message: Message, bot: Bot) -> None:
+    """Выгружает все заявки в CSV и отправляет админу."""
+    await message.answer("⏳ Генерирую файл с заявками...")
+
+    try:
+        filename = export_to_csv("applications_export.csv")
+
+        # Отправляем файл админу
+        document = FSInputFile(filename)
+        await bot.send_document(
+            chat_id=ADMIN_ID,
+            document=document,
+            caption="📥 <b>Экспорт заявок</b>\nФайл можно открыть в Excel или Google Sheets.",
+        )
+        await message.answer("✅ Файл успешно отправлен!")
+    except Exception as e:
+        logger.error(f"Ошибка при экспорте CSV: {e}")
+        await message.answer("⚠️ Произошла ошибка при создании файла.")
+
+
 # ==========================================
 # 4. ТОЧКА ВХОДА
 # ==========================================
 async def main() -> None:
     logger.info("Запуск бота...")
+
+    # Инициализация базы данных
+    init_db()
+    logger.info("База данных инициализирована.")
+
     custom_api_url = os.getenv("TELEGRAM_API_URL")
     if custom_api_url:
         logger.info(f"Используется кастомный API сервер: {custom_api_url}")
